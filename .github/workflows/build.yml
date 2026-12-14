@@ -1,0 +1,76 @@
+name: Build APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: 17
+          distribution: temurin
+
+      # The uploaded zip contains Git LFS pointer files instead of the real
+      # asset files. Replace them with the real files from the upstream repo.
+      - name: Restore real LFS assets from upstream
+        run: |
+          git lfs install --skip-repo
+          git clone --depth 1 https://github.com/Sketchware-Pro/Sketchware-Pro.git /tmp/upstream
+          (cd /tmp/upstream && git lfs pull || true)
+          count=0
+          for f in $(grep -rIl --exclude-dir=.git "^version https://git-lfs.github.com/spec/v1" . || true); do
+            src="/tmp/upstream/${f#./}"
+            if [ -f "$src" ] && ! grep -qI "^version https://git-lfs.github.com/spec/v1" "$src"; then
+              cp -f "$src" "$f"; count=$((count+1)); echo "restored $f"
+            else
+              echo "::warning::could not restore $f"
+            fi
+          done
+          echo "Restored $count LFS files"
+
+      - name: Install Android SDK 37
+        continue-on-error: true
+        run: |
+          yes | sdkmanager --licenses >/dev/null 2>&1 || true
+          sdkmanager "platforms;android-37" "build-tools;37.0.0" || sdkmanager "platforms;android-37.0" || true
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Make gradlew executable
+        run: chmod +x ./gradlew
+
+      - name: Build Debug APK
+        run: |
+          set -o pipefail
+          ./gradlew assembleDebug --stacktrace --warning-mode none 2>&1 | tee build.log
+
+      - name: Show the real error
+        if: failure()
+        run: |
+          {
+            echo "## Build error"
+            echo '```'
+            grep -n -A25 "What went wrong" build.log | head -60
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build.log
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-debug-apk
+          path: app/build/outputs/apk/debug/*.apk
